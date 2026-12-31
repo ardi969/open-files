@@ -1,0 +1,649 @@
+#!/usr/bin/env bash
+# open-files - list files held open by processes, from /proc.
+# Read-only. Pure Bash + coreutils; no lsof required.
+set -u
+set -o pipefail
+
+VERSION="1.0.0"
+US=$'\x1f'
+
+proc_dir="/proc"
+top=50
+sort_by="size"
+reverse=0
+show_all=0
+type_filter=""
+deleted_only=0
+process_filter=""
+user_filter=""
+pid_filter=""
+path_filter=""
+min_size=0
+output="table"
+detail=0
+full=0
+by_process=0
+include_self=0
+color_mode="auto"
+exclude_paths=()
+
+usage() {
+    cat <<'EOF'
+open-files - list files held open by processes (from /proc, read-only)
+
+Usage:
+  open-files [options] [PATH-SUBSTRING]
+
+By default only regular files and directories are shown, largest first.
+Deleted files that a process still holds open are flagged DELETED -
+that space is not freed until the process closes them.
+
+Options:
+  --all                  also show sockets, pipes, anon inodes, devices
+  --type TYPE            only: file|dir|socket|pipe|anon|device|other
+  --deleted-only         only deleted-but-still-open files
+  --process TEXT         process name contains TEXT (case-insensitive)
+  --pid N[,N...]         only these PIDs (repeatable)
+  --user NAME|UID        only processes of this user
+  --path TEXT            path contains TEXT (case-insensitive)
+  --exclude-path TEXT    path does not contain TEXT (repeatable)
+  --min-size SIZE        only files at least SIZE (bytes, or K/M/G/T suffix)
+  --top N                show at most N rows (default 50, 0 = all)
+  --sort KEY             size (default) | pid | process | path
+  --reverse              reverse the sort order
+  --by-process           one row per process: files, deleted, total size
+  --detail               also print each process command line
+  --full                 do not truncate process/user names
+  --include-self         include this script's own file descriptors
+  --json                 machine-readable output (with summary)
+  --csv                  CSV output
+  --quiet                one path per line
+  --color / --no-color   force or disable colour (NO_COLOR honoured)
+  --proc DIR             read DIR instead of /proc (fixture/snapshot)
+  -h, --help             this help
+  -V, --version          print version
+
+Exit codes: 0 = matches shown, 1 = nothing matched, 2 = usage error.
+EOF
+}
+
+die() {
+    printf 'open-files: %s\n' "$1" >&2
+    exit 2
+}
+
+# parse_size TEXT -> bytes on stdout, or return 1
+parse_size() {
+    local text=$1 num suffix mult=1
+    if [[ $text =~ ^([0-9]+)([KMGTkmgt])?[Bb]?$ ]]; then
+        num=${BASH_REMATCH[1]}
+        suffix=${BASH_REMATCH[2]:-}
+        case ${suffix^^} in
+            K) mult=1024 ;;
+            M) mult=$((1024 * 1024)) ;;
+            G) mult=$((1024 * 1024 * 1024)) ;;
+            T) mult=$((1024 * 1024 * 1024 * 1024)) ;;
+        esac
+        printf '%s' $((num * mult))
+    else
+        return 1
+    fi
+}
+
+human_size() {
+    local bytes=$1
+    if ((bytes < 0)); then
+        printf '?'
+    elif ((bytes < 1024)); then
+        printf '%d B' "$bytes"
+    else
+        awk -v b="$bytes" 'BEGIN {
+            split("KiB MiB GiB TiB PiB", u, " ")
+            v = b; i = 0
+            while (v >= 1024 && i < 5) { v /= 1024; i++ }
+            printf "%.1f %s", v, u[i]
+        }'
+    fi
+}
+
+sanitize() {
+    # Records are unit-separator delimited; keep fields single-line.
+    local s=$1
+    s=${s//$US/ }
+    s=${s//$'\t'/ }
+    s=${s//$'\n'/ }
+    s=${s//$'\r'/ }
+    printf '%s' "$s"
+}
+
+json_escape() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\t'/\\t}
+    printf '%s' "$s"
+}
+
+csv_escape() {
+    local s=$1
+    if [[ $s == *[,\"]* ]]; then
+        s=${s//\"/\"\"}
+        printf '"%s"' "$s"
+    else
+        printf '%s' "$s"
+    fi
+}
+
+truncate() {
+    local s=$1 width=$2
+    if ((full)) || ((${#s} <= width)); then
+        printf '%s' "$s"
+    else
+        printf '%s' "${s:0:width}"
+    fi
+}
+
+while (($# > 0)); do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        -V|--version) printf 'open-files %s\n' "$VERSION"; exit 0 ;;
+        --all) show_all=1 ;;
+        --deleted-only) deleted_only=1 ;;
+        --by-process) by_process=1 ;;
+        --detail) detail=1 ;;
+        --full) full=1 ;;
+        --include-self) include_self=1 ;;
+        --reverse) reverse=1 ;;
+        --json) output="json" ;;
+        --csv) output="csv" ;;
+        --quiet) output="quiet" ;;
+        --color) color_mode="always" ;;
+        --no-color) color_mode="never" ;;
+        --type)
+            (($# >= 2)) || die "--type needs a value"
+            case $2 in
+                file|dir|socket|pipe|anon|device|other) type_filter=$2 ;;
+                *) die "unknown --type: $2 (file|dir|socket|pipe|anon|device|other)" ;;
+            esac
+            shift ;;
+        --process)
+            (($# >= 2)) || die "--process needs a value"
+            process_filter=$2; shift ;;
+        --user)
+            (($# >= 2)) || die "--user needs a value"
+            user_filter=$2; shift ;;
+        --path)
+            (($# >= 2)) || die "--path needs a value"
+            [[ -z $path_filter ]] || die "path filter given twice"
+            path_filter=$2; shift ;;
+        --exclude-path)
+            (($# >= 2)) || die "--exclude-path needs a value"
+            exclude_paths+=("$2"); shift ;;
+        --pid)
+            (($# >= 2)) || die "--pid needs a value"
+            [[ $2 =~ ^[0-9]+(,[0-9]+)*$ ]] || die "bad --pid: $2"
+            pid_filter="${pid_filter},$2"
+            shift ;;
+        --min-size)
+            (($# >= 2)) || die "--min-size needs a value"
+            min_size=$(parse_size "$2") || die "bad --min-size: $2"
+            shift ;;
+        --top)
+            (($# >= 2)) || die "--top needs a value"
+            [[ $2 =~ ^[0-9]+$ ]] || die "bad --top: $2"
+            top=$2; shift ;;
+        --sort)
+            (($# >= 2)) || die "--sort needs a value"
+            case $2 in
+                size|pid|process|path) sort_by=$2 ;;
+                *) die "unknown --sort: $2 (size|pid|process|path)" ;;
+            esac
+            shift ;;
+        --proc)
+            (($# >= 2)) || die "--proc needs a value"
+            proc_dir=$2; shift ;;
+        --)
+            shift
+            while (($# > 0)); do
+                [[ -z $path_filter ]] || die "path filter given twice"
+                path_filter=$1; shift
+            done
+            break ;;
+        -*)
+            die "unknown option: $1 (try --help)" ;;
+        *)
+            [[ -z $path_filter ]] || die "path filter given twice"
+            path_filter=$1 ;;
+    esac
+    shift
+done
+
+if ((show_all)) && [[ -n $type_filter ]]; then
+    die "--all and --type cannot be combined"
+fi
+[[ -d $proc_dir ]] || die "proc directory not found: $proc_dir"
+
+use_color=0
+case $color_mode in
+    always) use_color=1 ;;
+    never) use_color=0 ;;
+    auto)
+        if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+            use_color=1
+        fi
+        ;;
+esac
+c_reset="" c_bold="" c_red=""
+if ((use_color)); then
+    c_reset=$'\033[0m'
+    c_bold=$'\033[1m'
+    c_red=$'\033[1;31m'
+fi
+
+records=$(mktemp) || die "cannot create temp file"
+trap 'rm -f "$records"' EXIT
+
+matched=0
+deleted_count=0
+deleted_bytes=0
+skipped=0
+declare -A seen_pid=()
+declare -A deleted_inode=()
+declare -A user_cache=()
+
+process_lc=${process_filter,,}
+path_lc=${path_filter,,}
+
+shopt -s nullglob
+for piddir in "$proc_dir"/[0-9]*; do
+    [[ -d $piddir ]] || continue
+    pid=${piddir##*/}
+    if ((pid == $$)) && ((include_self == 0)); then
+        continue
+    fi
+    if [[ -n $pid_filter && ",$pid_filter," != *",$pid,"* ]]; then
+        continue
+    fi
+
+    comm=""
+    if [[ -r $piddir/comm ]]; then
+        IFS= read -r comm < "$piddir/comm" || comm=""
+    fi
+    [[ -n $comm ]] || comm="(unknown)"
+    if [[ -n $process_lc && ${comm,,} != *"$process_lc"* ]]; then
+        continue
+    fi
+
+    uid=""
+    if [[ -r $piddir/status ]]; then
+        while read -r key value _rest; do
+            if [[ $key == "Uid:" ]]; then
+                uid=$value
+                break
+            fi
+        done < "$piddir/status"
+    fi
+    user="-"
+    if [[ -n $uid ]]; then
+        if [[ -z ${user_cache[$uid]:-} ]]; then
+            name=$(getent passwd "$uid" 2>/dev/null | cut -d: -f1)
+            user_cache[$uid]=${name:-$uid}
+        fi
+        user=${user_cache[$uid]}
+    fi
+    if [[ -n $user_filter && $user != "$user_filter" && $uid != "$user_filter" ]]; then
+        continue
+    fi
+
+    cmdline=""
+    if [[ -r $piddir/cmdline ]]; then
+        cmdline=$(tr '\0' ' ' < "$piddir/cmdline")
+        cmdline=${cmdline%"${cmdline##*[! ]}"}
+    fi
+    [[ -n $cmdline ]] || cmdline="[$comm]"
+
+    fds=("$piddir"/fd/*)
+    if ((${#fds[@]} == 0)); then
+        # Empty can mean "no fds" or "not allowed to look" (other users).
+        if [[ -d $piddir/fd && ! -r $piddir/fd ]]; then
+            skipped=$((skipped + 1))
+        fi
+        continue
+    fi
+
+    for fdpath in "${fds[@]}"; do
+        fd=${fdpath##*/}
+        [[ $fd =~ ^[0-9]+$ ]] || continue
+        target=$(readlink -- "$fdpath" 2>/dev/null) || continue
+        [[ -n $target ]] || continue
+
+        deleted=0
+        path=$target
+        if [[ $target == *" (deleted)" ]]; then
+            deleted=1
+            path=${target%" (deleted)"}
+        fi
+        if ((deleted_only)) && ((deleted == 0)); then
+            continue
+        fi
+        if [[ -n $path_lc && ${path,,} != *"$path_lc"* ]]; then
+            continue
+        fi
+        excluded=0
+        for ex in "${exclude_paths[@]}"; do
+            if [[ ${path,,} == *"${ex,,}"* ]]; then
+                excluded=1
+                break
+            fi
+        done
+        ((excluded == 0)) || continue
+
+        type="other"
+        size=-1
+        inode=""
+        case $target in
+            socket:\[*\]) type="socket" ;;
+            pipe:\[*\]) type="pipe" ;;
+            anon_inode:*) type="anon" ;;
+            *)
+                if stat_out=$(stat -Lc '%F|%s|%d:%i' -- "$fdpath" 2>/dev/null); then
+                    ftype=${stat_out%%|*}
+                    rest=${stat_out#*|}
+                    size=${rest%%|*}
+                    inode=${rest#*|}
+                    case $ftype in
+                        "regular file"|"regular empty file") type="file" ;;
+                        directory) type="dir" ;;
+                        "character special file"|"block special file") type="device" ;;
+                        fifo) type="pipe" ;;
+                        socket) type="socket" ;;
+                        *) type="other" ;;
+                    esac
+                elif ((deleted)); then
+                    # Deleted and already unstat-able in a fixture/snapshot;
+                    # on a live /proc the fd itself still stats fine.
+                    type="file"
+                fi
+                ;;
+        esac
+
+        if [[ -n $type_filter ]]; then
+            [[ $type == "$type_filter" ]] || continue
+        elif ((show_all == 0)); then
+            [[ $type == "file" || $type == "dir" ]] || continue
+        fi
+        if ((min_size > 0)) && ((size < min_size)); then
+            continue
+        fi
+
+        mode="-"
+        if [[ -r $piddir/fdinfo/$fd ]]; then
+            while read -r key value _rest; do
+                if [[ $key == "flags:" && $value =~ ^[0-7]+$ ]]; then
+                    case $(((8#$value) & 3)) in
+                        0) mode="r" ;;
+                        1) mode="w" ;;
+                        2) mode="rw" ;;
+                        *) mode="-" ;;
+                    esac
+                    break
+                fi
+            done < "$piddir/fdinfo/$fd"
+        fi
+
+        printf '%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n' \
+            "$size" "$US" "$pid" "$US" "$(sanitize "$comm")" "$US" \
+            "$(sanitize "$user")" "$US" "$uid" "$US" "$fd" "$US" \
+            "$mode" "$US" "$type" "$US" "$deleted" "$US" \
+            "$(sanitize "$path")" "$US" "$inode" "$US" \
+            "$(sanitize "$cmdline")" >> "$records"
+
+        matched=$((matched + 1))
+        seen_pid[$pid]=1
+        if ((deleted)); then
+            deleted_count=$((deleted_count + 1))
+            if ((size >= 0)); then
+                key=${inode:-"$pid:$fd"}
+                if [[ -z ${deleted_inode[$key]:-} ]]; then
+                    deleted_inode[$key]=1
+                    deleted_bytes=$((deleted_bytes + size))
+                fi
+            fi
+        fi
+    done
+done
+
+processes=${#seen_pid[@]}
+shown=$matched
+if ((top > 0 && shown > top)); then
+    shown=$top
+fi
+
+sorted=$(mktemp) || die "cannot create temp file"
+trap 'rm -f "$records" "$sorted"' EXIT
+
+sort_args=(-t "$US")
+case $sort_by in
+    size) sort_args+=('-k1,1nr' '-k2,2n' '-k6,6n') ;;
+    pid) sort_args+=('-k2,2n' '-k6,6n') ;;
+    process) sort_args+=('-k3,3f' '-k2,2n' '-k6,6n') ;;
+    path) sort_args+=('-k10,10f' '-k2,2n' '-k6,6n') ;;
+esac
+if ((reverse)); then
+    LC_ALL=C sort "${sort_args[@]}" "$records" | tac > "$sorted"
+else
+    LC_ALL=C sort "${sort_args[@]}" "$records" > "$sorted"
+fi
+
+summary_text() {
+    local text
+    if ((by_process)); then
+        text="Showing $proc_shown of $processes process(es), $matched open file(s)"
+    else
+        text="Showing $shown of $matched open file(s) from $processes process(es)"
+    fi
+    if ((deleted_count > 0)); then
+        text+=", $deleted_count deleted holding $(human_size "$deleted_bytes")"
+    fi
+    text+="."
+    if ((skipped > 0)); then
+        text+=" $skipped process(es) unreadable (try sudo)."
+    fi
+    printf '%s' "$text"
+}
+
+if ((by_process)); then
+    agg=$(mktemp) || die "cannot create temp file"
+    trap 'rm -f "$records" "$sorted" "$agg"' EXIT
+    # Aggregate per process; a file held via several fds of one process
+    # counts once towards that process total.
+    awk -F "$US" '
+        {
+            pid = $2
+            if (!(pid in proc)) { proc[pid] = $3; user[pid] = $4 }
+            count[pid]++
+            if ($9 == 1) deleted[pid]++
+            if ($1 >= 0) {
+                key = ($11 != "") ? pid SUBSEP $11 : pid SUBSEP "fd" $6
+                if (!(key in seen)) { seen[key] = 1; bytes[pid] += $1 }
+            }
+        }
+        END {
+            for (pid in proc)
+                printf "%d%s%s%s%s%s%s%s%d%s%d\n", bytes[pid], FS, pid, FS,
+                    proc[pid], FS, user[pid], FS, count[pid], FS, deleted[pid]
+        }' "$records" > "$agg"
+
+    agg_sorted=$(mktemp) || die "cannot create temp file"
+    trap 'rm -f "$records" "$sorted" "$agg" "$agg_sorted"' EXIT
+    case $sort_by in
+        pid) LC_ALL=C sort -t "$US" -k2,2n "$agg" > "$agg_sorted" ;;
+        process) LC_ALL=C sort -t "$US" -k3,3f -k2,2n "$agg" > "$agg_sorted" ;;
+        *) LC_ALL=C sort -t "$US" -k1,1nr -k2,2n "$agg" > "$agg_sorted" ;;
+    esac
+    if ((reverse)); then
+        tac "$agg_sorted" > "$agg"
+        mv "$agg" "$agg_sorted"
+    fi
+
+    proc_shown=$processes
+    if ((top > 0 && proc_shown > top)); then
+        proc_shown=$top
+    fi
+
+    case $output in
+        json)
+            printf '{"proc": "%s", "processes": [' "$(json_escape "$proc_dir")"
+            first=1
+            n=0
+            while IFS="$US" read -r bytes pid comm user count del; do
+                n=$((n + 1))
+                ((top == 0 || n <= top)) || break
+                ((first)) || printf ','
+                first=0
+                printf '\n  {"pid": %s, "process": "%s", "user": "%s", "files": %s, "deleted": %s, "total_bytes": %s}' \
+                    "$pid" "$(json_escape "$comm")" "$(json_escape "$user")" \
+                    "$count" "$del" "$bytes"
+            done < "$agg_sorted"
+            if ((first == 0)); then
+                printf '\n'
+            fi
+            printf '], "summary": {"matched": %s, "shown_processes": %s, "processes": %s, "deleted": %s, "deleted_bytes": %s, "skipped_processes": %s}}\n' \
+                "$matched" "$proc_shown" "$processes" "$deleted_count" \
+                "$deleted_bytes" "$skipped"
+            ;;
+        csv)
+            printf 'pid,process,user,files,deleted,total_bytes\n'
+            n=0
+            while IFS="$US" read -r bytes pid comm user count del; do
+                n=$((n + 1))
+                ((top == 0 || n <= top)) || break
+                printf '%s,%s,%s,%s,%s,%s\n' "$pid" "$(csv_escape "$comm")" \
+                    "$(csv_escape "$user")" "$count" "$del" "$bytes"
+            done < "$agg_sorted"
+            ;;
+        quiet)
+            n=0
+            while IFS="$US" read -r _bytes pid _comm _user _count _del; do
+                n=$((n + 1))
+                ((top == 0 || n <= top)) || break
+                printf '%s\n' "$pid"
+            done < "$agg_sorted"
+            ;;
+        table)
+            if ((matched == 0)); then
+                printf 'No open files matched.\n'
+            else
+                printf '%s%-7s %-16s %-12s %6s %8s %11s%s\n' "$c_bold" \
+                    "PID" "PROCESS" "USER" "FILES" "DELETED" "TOTAL" "$c_reset"
+                n=0
+                while IFS="$US" read -r bytes pid comm user count del; do
+                    n=$((n + 1))
+                    ((top == 0 || n <= top)) || break
+                    printf '%-7s %-16s %-12s %6s %8s %11s\n' "$pid" \
+                        "$(truncate "$comm" 16)" "$(truncate "$user" 12)" \
+                        "$count" "$del" "$(human_size "$bytes")"
+                done < "$agg_sorted"
+            fi
+            shown=$proc_shown
+            printf '\n%s\n' "$(summary_text)"
+            ;;
+    esac
+    ((matched > 0)) && exit 0
+    exit 1
+fi
+
+case $output in
+    json)
+        printf '{"proc": "%s", "files": [' "$(json_escape "$proc_dir")"
+        first=1
+        n=0
+        while IFS="$US" read -r size pid comm user uid fd mode type deleted path inode cmdline; do
+            n=$((n + 1))
+            ((top == 0 || n <= top)) || break
+            ((first)) || printf ','
+            first=0
+            size_json=$size
+            if ((size < 0)); then
+                size_json="null"
+            fi
+            uid_json=${uid:-null}
+            deleted_json="false"
+            if ((deleted)); then
+                deleted_json="true"
+            fi
+            printf '\n  {"pid": %s, "process": "%s", "user": "%s", "uid": %s, "fd": %s, "mode": "%s", "type": "%s", "deleted": %s, "size_bytes": %s, "path": "%s", "command": "%s"}' \
+                "$pid" "$(json_escape "$comm")" "$(json_escape "$user")" \
+                "$uid_json" "$fd" "$mode" "$type" "$deleted_json" \
+                "$size_json" "$(json_escape "$path")" \
+                "$(json_escape "$cmdline")"
+            : "$inode"
+        done < "$sorted"
+        if ((first == 0)); then
+            printf '\n'
+        fi
+        printf '], "summary": {"matched": %s, "shown": %s, "processes": %s, "deleted": %s, "deleted_bytes": %s, "skipped_processes": %s}}\n' \
+            "$matched" "$shown" "$processes" "$deleted_count" \
+            "$deleted_bytes" "$skipped"
+        ;;
+    csv)
+        printf 'pid,process,user,fd,mode,type,deleted,size_bytes,path\n'
+        n=0
+        while IFS="$US" read -r size pid comm user _uid fd mode type deleted path _inode _cmdline; do
+            n=$((n + 1))
+            ((top == 0 || n <= top)) || break
+            size_csv=$size
+            if ((size < 0)); then
+                size_csv=""
+            fi
+            printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$pid" \
+                "$(csv_escape "$comm")" "$(csv_escape "$user")" "$fd" \
+                "$mode" "$type" "$deleted" "$size_csv" \
+                "$(csv_escape "$path")"
+        done < "$sorted"
+        ;;
+    quiet)
+        n=0
+        while IFS="$US" read -r _size _pid _comm _user _uid _fd _mode _type _deleted path _inode _cmdline; do
+            n=$((n + 1))
+            ((top == 0 || n <= top)) || break
+            printf '%s\n' "$path"
+        done < "$sorted"
+        ;;
+    table)
+        if ((matched == 0)); then
+            printf 'No open files matched.\n'
+        else
+            printf '%s%-7s %-16s %-12s %5s %-4s %-7s %11s %-8s %s%s\n' \
+                "$c_bold" "PID" "PROCESS" "USER" "FD" "MODE" "TYPE" \
+                "SIZE" "FLAGS" "PATH" "$c_reset"
+            n=0
+            while IFS="$US" read -r size pid comm user _uid fd mode type deleted path _inode cmdline; do
+                n=$((n + 1))
+                ((top == 0 || n <= top)) || break
+                flag="-"
+                flag_color=""
+                if ((deleted)); then
+                    flag="DELETED"
+                    flag_color=$c_red
+                fi
+                printf '%-7s %-16s %-12s %5s %-4s %-7s %11s %s%-8s%s %s\n' \
+                    "$pid" "$(truncate "$comm" 16)" \
+                    "$(truncate "$user" 12)" "$fd" "$mode" "$type" \
+                    "$(human_size "$size")" "$flag_color" "$flag" \
+                    "$c_reset" "$path"
+                if ((detail)); then
+                    printf '        %s\n' "$cmdline"
+                fi
+            done < "$sorted"
+        fi
+        printf '\n%s\n' "$(summary_text)"
+        ;;
+esac
+
+if ((matched > 0)); then
+    exit 0
+fi
+exit 1
